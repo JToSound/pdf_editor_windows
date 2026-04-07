@@ -7,10 +7,22 @@ let zoom = 1.0;
 let currentTool = 'select';
 let originalPdfBytes = null;
 
-const pdfjsLib = window['pdfjs-dist/build/pdf'];
-pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.0.379/pdf.worker.min.js';
+// pdf.js global (from cdnjs UMD build)
+const pdfjsLib = window.pdfjsLib;
+if (pdfjsLib && pdfjsLib.GlobalWorkerOptions) {
+  pdfjsLib.GlobalWorkerOptions.workerSrc =
+    'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.7.570/pdf.worker.min.js';
+} else {
+  console.error('pdf.js library not found on window.pdfjsLib');
+}
 
-const { PDFDocument, rgb } = PDFLib;
+// pdf-lib global (from unpkg UMD build)
+let PDFDocument, rgb;
+if (window.PDFLib) {
+  ({ PDFDocument, rgb } = window.PDFLib);
+} else {
+  console.error('pdf-lib library not found on window.PDFLib');
+}
 
 const fileNameEl = document.getElementById('file-name');
 const pdfContainer = document.getElementById('pdf-container');
@@ -34,7 +46,7 @@ function ensureCanvas() {
 }
 
 async function renderPage(num) {
-  if (!pdfDoc) return;
+  if (!pdfDoc || !pdfjsLib) return;
   const page = await pdfDoc.getPage(num);
   const viewport = page.getViewport({ scale: zoom });
   ensureCanvas();
@@ -52,6 +64,7 @@ async function renderPage(num) {
 }
 
 async function loadPdfFromBytes(bytes) {
+  if (!pdfjsLib) return;
   originalPdfBytes = bytes;
   const loadingTask = pdfjsLib.getDocument({ data: bytes });
   pdfDoc = await loadingTask.promise;
@@ -103,7 +116,7 @@ document.getElementById('btn-open').addEventListener('click', async () => {
 });
 
 async function exportWithSimpleHighlight() {
-  if (!originalPdfBytes) return;
+  if (!originalPdfBytes || !PDFDocument) return;
   const pdfDocLib = await PDFDocument.load(originalPdfBytes);
   const pages = pdfDocLib.getPages();
   const firstPage = pages[0];
