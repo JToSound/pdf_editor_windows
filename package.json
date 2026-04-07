@@ -1,0 +1,16 @@
+{
+  "name": "pdf_editor_windows",
+  "version": "0.1.0",
+  "description": "Electron-based PDF editor for Windows 11 using pdf.js and pdf-lib.",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron ."
+  },
+  "keywords": ["electron", "pdf", "pdf editor", "windows"],
+  "author": "JToSound",
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "^30.0.0"
+  }
+}
