@@ -7,6 +7,17 @@ let zoom = 1.0;
 let currentTool = 'select';
 let originalPdfBytes = null;
 
+// Annotation state
+const highlights = []; // { page, xRel, yRel, wRel, hRel }
+const penStrokes = []; // { page, points: [{ xRel, yRel }] }
+const comments = [];   // { page, xRel, yRel, text }
+
+let isHighlighting = false;
+let highlightCurrent = null; // { page, xRel, yRel, wRel, hRel }
+
+let isPenDrawing = false;
+let currentPenStroke = null;
+
 // pdf.js global (from cdnjs UMD build)
 const pdfjsLib = window.pdfjsLib;
 if (pdfjsLib && pdfjsLib.GlobalWorkerOptions) {
@@ -32,35 +43,68 @@ const statusZoomEl = document.getElementById('status-zoom');
 const zoomLabelEl = document.getElementById('zoom-label');
 const currentToolEl = document.getElementById('current-tool');
 
-let canvas;
-let ctx;
+let pdfCanvas;
+let pdfCtx;
+let annotationCanvas;
+let annotationCtx;
 
-function ensureCanvas() {
-  if (!canvas) {
-    canvas = document.createElement('canvas');
-    canvas.id = 'pdf-canvas';
+pdfContainer.style.position = 'relative';
+
+function ensureCanvases() {
+  if (!pdfCanvas) {
+    pdfCanvas = document.createElement('canvas');
+    pdfCanvas.id = 'pdf-canvas';
+    pdfCanvas.style.display = 'block';
     pdfContainer.innerHTML = '';
-    pdfContainer.appendChild(canvas);
-    ctx = canvas.getContext('2d');
+    pdfContainer.appendChild(pdfCanvas);
+    pdfCtx = pdfCanvas.getContext('2d');
+
+    // Pointer events on the PDF canvas for tools
+    pdfCanvas.addEventListener('mousedown', handleMouseDown);
+    pdfCanvas.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
   }
+
+  if (!annotationCanvas) {
+    annotationCanvas = document.createElement('canvas');
+    annotationCanvas.id = 'annotation-canvas';
+    annotationCanvas.style.position = 'absolute';
+    annotationCanvas.style.left = '0';
+    annotationCanvas.style.top = '0';
+    annotationCanvas.style.pointerEvents = 'none';
+    pdfContainer.appendChild(annotationCanvas);
+    annotationCtx = annotationCanvas.getContext('2d');
+  }
+
+  syncAnnotationCanvasSize();
+}
+
+function syncAnnotationCanvasSize() {
+  if (!pdfCanvas || !annotationCanvas) return;
+  annotationCanvas.width = pdfCanvas.width;
+  annotationCanvas.height = pdfCanvas.height;
 }
 
 async function renderPage(num) {
   if (!pdfDoc || !pdfjsLib) return;
   const page = await pdfDoc.getPage(num);
   const viewport = page.getViewport({ scale: zoom });
-  ensureCanvas();
-  canvas.height = viewport.height;
-  canvas.width = viewport.width;
+  ensureCanvases();
+
+  pdfCanvas.height = viewport.height;
+  pdfCanvas.width = viewport.width;
+  syncAnnotationCanvasSize();
 
   const renderContext = {
-    canvasContext: ctx,
+    canvasContext: pdfCtx,
     viewport
   };
 
   await page.render(renderContext).promise;
   currentPage = num;
   statusPageEl.textContent = `Page ${currentPage} / ${pageCount}`;
+
+  drawAnnotationsForPage(currentPage);
 }
 
 async function loadPdfFromBytes(bytes) {
@@ -105,6 +149,168 @@ function setTool(tool) {
   if (btn) btn.classList.add('active');
 }
 
+function drawAnnotationsForPage(pageNum) {
+  if (!annotationCtx || !annotationCanvas) return;
+  annotationCtx.clearRect(0, 0, annotationCanvas.width, annotationCanvas.height);
+  const w = annotationCanvas.width;
+  const h = annotationCanvas.height;
+
+  // Draw stored highlights
+  highlights
+    .filter(hh => hh.page === pageNum)
+    .forEach(hh => {
+      annotationCtx.save();
+      annotationCtx.fillStyle = 'rgba(255, 255, 0, 0.35)';
+      annotationCtx.fillRect(
+        hh.xRel * w,
+        hh.yRel * h,
+        hh.wRel * w,
+        hh.hRel * h
+      );
+      annotationCtx.restore();
+    });
+
+  // Draw stored pen strokes
+  penStrokes
+    .filter(ps => ps.page === pageNum)
+    .forEach(ps => {
+      if (ps.points.length < 2) return;
+      annotationCtx.save();
+      annotationCtx.strokeStyle = 'rgba(34, 197, 94, 0.9)'; // green-ish pen
+      annotationCtx.lineWidth = 2;
+      annotationCtx.lineJoin = 'round';
+      annotationCtx.lineCap = 'round';
+      annotationCtx.beginPath();
+      ps.points.forEach((pt, idx) => {
+        const x = pt.xRel * w;
+        const y = pt.yRel * h;
+        if (idx === 0) annotationCtx.moveTo(x, y);
+        else annotationCtx.lineTo(x, y);
+      });
+      annotationCtx.stroke();
+      annotationCtx.restore();
+    });
+
+  // Draw comment markers
+  comments
+    .filter(c => c.page === pageNum)
+    .forEach(c => {
+      const x = c.xRel * w;
+      const y = c.yRel * h;
+      const r = 6;
+      annotationCtx.save();
+      annotationCtx.fillStyle = 'rgba(59, 130, 246, 0.95)'; // blue marker
+      annotationCtx.beginPath();
+      annotationCtx.arc(x, y, r, 0, Math.PI * 2);
+      annotationCtx.fill();
+      annotationCtx.restore();
+    });
+
+  // Draw current highlight preview if any
+  if (highlightCurrent && highlightCurrent.page === pageNum) {
+    annotationCtx.save();
+    annotationCtx.fillStyle = 'rgba(253, 224, 71, 0.45)';
+    annotationCtx.fillRect(
+      highlightCurrent.xRel * w,
+      highlightCurrent.yRel * h,
+      highlightCurrent.wRel * w,
+      highlightCurrent.hRel * h
+    );
+    annotationCtx.restore();
+  }
+}
+
+function getRelativePoint(event) {
+  if (!pdfCanvas) return null;
+  const rect = pdfCanvas.getBoundingClientRect();
+  const x = event.clientX - rect.left;
+  const y = event.clientY - rect.top;
+  const xRel = x / pdfCanvas.width;
+  const yRel = y / pdfCanvas.height;
+  return { xRel, yRel };
+}
+
+function handleMouseDown(e) {
+  if (!pdfDoc) return;
+  const pt = getRelativePoint(e);
+  if (!pt) return;
+
+  if (currentTool === 'highlight') {
+    isHighlighting = true;
+    highlightCurrent = {
+      page: currentPage,
+      xRel: pt.xRel,
+      yRel: pt.yRel,
+      wRel: 0,
+      hRel: 0
+    };
+  } else if (currentTool === 'pen') {
+    isPenDrawing = true;
+    currentPenStroke = {
+      page: currentPage,
+      points: [pt]
+    };
+    penStrokes.push(currentPenStroke);
+  } else if (currentTool === 'comment') {
+    const text = window.prompt('Comment:');
+    if (text && text.trim()) {
+      comments.push({
+        page: currentPage,
+        xRel: pt.xRel,
+        yRel: pt.yRel,
+        text: text.trim()
+      });
+      drawAnnotationsForPage(currentPage);
+    }
+  }
+}
+
+function handleMouseMove(e) {
+  if (!pdfDoc) return;
+  const pt = getRelativePoint(e);
+  if (!pt) return;
+
+  if (isHighlighting && highlightCurrent) {
+    const startX = highlightCurrent.xRel;
+    const startY = highlightCurrent.yRel;
+    const endX = pt.xRel;
+    const endY = pt.yRel;
+
+    const xRel = Math.min(startX, endX);
+    const yRel = Math.min(startY, endY);
+    const wRel = Math.abs(endX - startX);
+    const hRel = Math.abs(endY - startY);
+
+    highlightCurrent.xRel = xRel;
+    highlightCurrent.yRel = yRel;
+    highlightCurrent.wRel = wRel;
+    highlightCurrent.hRel = hRel;
+
+    drawAnnotationsForPage(currentPage);
+  } else if (isPenDrawing && currentPenStroke) {
+    currentPenStroke.points.push(pt);
+    drawAnnotationsForPage(currentPage);
+  }
+}
+
+function handleMouseUp(_e) {
+  if (isHighlighting && highlightCurrent) {
+    // Finalize highlight if it has a visible size
+    if (highlightCurrent.wRel > 0.001 && highlightCurrent.hRel > 0.001) {
+      highlights.push({ ...highlightCurrent });
+    }
+    isHighlighting = false;
+    highlightCurrent = null;
+    drawAnnotationsForPage(currentPage);
+  }
+
+  if (isPenDrawing) {
+    isPenDrawing = false;
+    currentPenStroke = null;
+    drawAnnotationsForPage(currentPage);
+  }
+}
+
 // Basic open/save
 
 document.getElementById('btn-open').addEventListener('click', async () => {
@@ -112,25 +318,85 @@ document.getElementById('btn-open').addEventListener('click', async () => {
   if (!result) return;
   const bytes = Uint8Array.from(atob(result.data), c => c.charCodeAt(0));
   fileNameEl.textContent = result.path.split(/[\\/]/).pop();
+  // Reset annotations when opening a new file
+  highlights.length = 0;
+  penStrokes.length = 0;
+  comments.length = 0;
   await loadPdfFromBytes(bytes);
 });
 
-async function exportWithSimpleHighlight() {
+async function exportWithAnnotations() {
   if (!originalPdfBytes || !PDFDocument) return;
   const pdfDocLib = await PDFDocument.load(originalPdfBytes);
   const pages = pdfDocLib.getPages();
-  const firstPage = pages[0];
-  const { width, height } = firstPage.getSize();
 
-  // Demo highlight rectangle near top of first page
-  firstPage.drawRectangle({
-    x: 50,
-    y: height - 140,
-    width: width - 100,
-    height: 40,
-    color: rgb(1, 1, 0),
-    opacity: 0.35,
-    borderWidth: 0
+  // Apply highlights
+  highlights.forEach(hh => {
+    const pageIndex = hh.page - 1;
+    if (!pages[pageIndex]) return;
+    const page = pages[pageIndex];
+    const { width, height } = page.getSize();
+
+    const rectWidth = hh.wRel * width;
+    const rectHeight = hh.hRel * height;
+    const x = hh.xRel * width;
+    const yTop = hh.yRel * height;
+    const y = height - yTop - rectHeight; // convert from top-left to PDF bottom-left
+
+    page.drawRectangle({
+      x,
+      y,
+      width: rectWidth,
+      height: rectHeight,
+      color: rgb(1, 1, 0),
+      opacity: 0.35,
+      borderWidth: 0
+    });
+  });
+
+  // Apply pen strokes
+  penStrokes.forEach(ps => {
+    const pageIndex = ps.page - 1;
+    if (!pages[pageIndex] || ps.points.length < 2) return;
+    const page = pages[pageIndex];
+    const { width, height } = page.getSize();
+
+    for (let i = 1; i < ps.points.length; i++) {
+      const p0 = ps.points[i - 1];
+      const p1 = ps.points[i];
+      const x0 = p0.xRel * width;
+      const y0Top = p0.yRel * height;
+      const y0 = height - y0Top;
+      const x1 = p1.xRel * width;
+      const y1Top = p1.yRel * height;
+      const y1 = height - y1Top;
+
+      page.drawLine({
+        start: { x: x0, y: y0 },
+        end: { x: x1, y: y1 },
+        thickness: 1.5,
+        color: rgb(0, 0, 0)
+      });
+    }
+  });
+
+  // Apply comments as small text notes
+  comments.forEach(c => {
+    const pageIndex = c.page - 1;
+    if (!pages[pageIndex]) return;
+    const page = pages[pageIndex];
+    const { width, height } = page.getSize();
+
+    const x = c.xRel * width;
+    const yTop = c.yRel * height;
+    const y = height - yTop - 12; // offset for text height
+
+    page.drawText(`💬 ${c.text}`, {
+      x,
+      y,
+      size: 10,
+      color: rgb(0, 0, 0)
+    });
   });
 
   const pdfBytes = await pdfDocLib.save();
@@ -142,7 +408,7 @@ async function exportWithSimpleHighlight() {
 // Save button
 
 document.getElementById('btn-save').addEventListener('click', async () => {
-  await exportWithSimpleHighlight();
+  await exportWithAnnotations();
 });
 
 // Zoom controls
